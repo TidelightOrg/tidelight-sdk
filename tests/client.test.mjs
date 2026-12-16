@@ -24,7 +24,7 @@ test("starts, polls, and cancels an asynchronous research job", async () => {
     const method = init?.method ?? "GET";
     const body = method === "POST" ? { job_id: jobId, status: "queued", duplicate: false, request_id: "r1" }
       : method === "DELETE" ? { job_id: jobId, status: "cancelled", request_id: "r3" }
-        : { job_id: jobId, ticker: "NVDA", status: "complete", attempts: 1, max_attempts: 3, result: { type: "company_snapshot" }, error: null, created_at: "2026-01-01T00:00:00Z", started_at: null, completed_at: "2026-01-01T00:01:00Z", retry_at: null, request_id: "r2" };
+        : { job_id: jobId, ticker: "NVDA", status: "complete", attempts: 1, max_attempts: 3, result: { type: "company_snapshot", answer: { status: "partial", sections: [{ ticker: "NVDA", text: "Revenue increased last quarter.", sourceUrls: ["https://www.sec.gov/example"] }], limitation: "Customer names were not established." } }, error: null, created_at: "2026-01-01T00:00:00Z", started_at: null, completed_at: "2026-01-01T00:01:00Z", retry_at: null, request_id: "r2" };
     return Response.json(body, { status: method === "POST" ? 202 : method === "DELETE" ? 202 : 200 });
   } });
   const accepted = await client.startCompanyResearch("NVDA", "job-key-0001");
@@ -33,6 +33,7 @@ test("starts, polls, and cancels an asynchronous research job", async () => {
   const result = await client.waitForResearchJob(jobId, { intervalMs: 250, timeoutMs: 1000 });
   assert.equal(result.status, "complete");
   assert.equal(result.result.type, "company_snapshot");
+  assert.deepEqual(result.result.answer, { status: "partial", sections: [{ ticker: "NVDA", text: "Revenue increased last quarter.", sourceUrls: ["https://www.sec.gov/example"] }], limitation: "Customer names were not established." });
   assert.equal((await client.cancelResearchJob(jobId)).status, "cancelled");
 });
 
@@ -171,4 +172,20 @@ test("does not retry webhook mutations without server idempotency support", asyn
   const client = new TidelightClient({ apiKey: key, maxRetries: 3, fetch: async () => { calls++; return Response.json({ error: { code: "service_unavailable", message: "Try later" } }, { status: 503 }); } });
   await assert.rejects(client.createWebhook({ name: "Research", url: "https://example.com/hook", events: ["research.job.completed"] }), error => error instanceof TidelightApiError && error.code === "service_unavailable");
   assert.equal(calls, 1);
+});
+
+test("free-form research uses the dedicated endpoint and sends owned context only by ID", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000001";
+  const calls = [];
+  const client = new TidelightClient({ apiKey: `tl_test_${"x".repeat(43)}`, fetch: async (input, init) => {
+    calls.push({ url: String(input), body: JSON.parse(init.body), headers: new Headers(init.headers) });
+    return Response.json({ job_id: jobId, status: "queued", duplicate: false, request_id: "r" }, { status: 202 });
+  } });
+  await assert.rejects(client.submitResearchAnswer("NVDA", "bad", "stable-key-1"), TypeError);
+  await assert.rejects(client.submitResearchAnswer("NVDA", "What changed?", "stable-key-1", { contextJobId: "invalid" }), TypeError);
+  assert.equal((await client.submitResearchAnswer("NVDA", " What  changed? ", "stable-key-1", { contextJobId: jobId })).job_id, jobId);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/v1\/research\/answers$/);
+  assert.deepEqual(calls[0].body, { ticker: "NVDA", question: "What changed?", context_job_id: jobId });
+  assert.equal(calls[0].headers.get("Idempotency-Key"), "stable-key-1");
 });
